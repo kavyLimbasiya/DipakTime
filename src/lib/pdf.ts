@@ -831,6 +831,134 @@ export function downloadGstInvoicePdf(
   doc.save(`Invoice_${safeNo}.pdf`);
 }
 
+const UNSUPPORTED_COLOR_FN_TEST = /\b(?:oklch|oklab|lch|lab|color-mix)\s*\(/i;
+const UNSUPPORTED_COLOR_FN_RE = /\b(?:oklch|oklab|lch|lab|color-mix)\s*\(/gi;
+
+function createCanvasColorConverter(): (expr: string) => string | null {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1;
+  canvas.height = 1;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return () => null;
+
+  return (expr: string): string | null => {
+    const trimmed = expr.trim();
+    if (!trimmed) return null;
+    if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function') {
+      if (!CSS.supports('color', trimmed)) return null;
+    }
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0)';
+    ctx.fillStyle = trimmed;
+    ctx.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+    if (a === 0) return 'transparent';
+    if (a === 255) return `rgb(${r}, ${g}, ${b})`;
+    return `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
+  };
+}
+
+/**
+ * Replaces every balanced occurrence of oklch(...), oklab(...), lch(...), lab(...),
+ * and color-mix(...) in a CSS string using the provided replacer callback.
+ */
+function replaceColorFunctions(
+  cssText: string,
+  replacer: (fullExpr: string, fnName: string) => string
+): string {
+  if (!UNSUPPORTED_COLOR_FN_TEST.test(cssText)) return cssText;
+
+  let out = '';
+  let lastIndex = 0;
+  UNSUPPORTED_COLOR_FN_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = UNSUPPORTED_COLOR_FN_RE.exec(cssText)) !== null) {
+    const start = match.index;
+    const parenOpen = start + match[0].length - 1;
+    let depth = 0;
+    let end = parenOpen;
+    while (end < cssText.length) {
+      const ch = cssText[end];
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) break;
+      }
+      end++;
+    }
+    if (depth !== 0) {
+      // Unbalanced parens; leave remaining text as-is
+      continue;
+    }
+    const fullExpr = cssText.slice(start, end + 1);
+    const fnName = match[0].slice(0, -1).trim().toLowerCase();
+    out += cssText.slice(lastIndex, start) + replacer(fullExpr, fnName);
+    lastIndex = end + 1;
+    UNSUPPORTED_COLOR_FN_RE.lastIndex = lastIndex;
+  }
+
+  out += cssText.slice(lastIndex);
+  return out;
+}
+
+/**
+ * Converts Tailwind v4 modern CSS color functions (oklch, oklab, lch, lab, color-mix)
+ * into rgb()/rgba()/transparent so html2canvas 1.4.1 can parse stylesheets without throwing.
+ */
+function sanitizeCssColors(
+  cssText: string,
+  toSafeColor: (expr: string) => string | null,
+  customProps: Map<string, string>
+): string {
+  if (!UNSUPPORTED_COLOR_FN_TEST.test(cssText)) return cssText;
+
+  // Pass 1: convert simple color functions (oklch, oklab, lch, lab)
+  let pass1 = replaceColorFunctions(cssText, (fullExpr, fnName) => {
+    if (fnName === 'color-mix') return fullExpr;
+    return toSafeColor(fullExpr) ?? '#334155';
+  });
+
+  // Collect resolved custom property values (e.g. --color-slate-900: rgb(...))
+  const propRe = /(--[a-zA-Z0-9_-]+)\s*:\s*([^;{}]+)/g;
+  let propMatch: RegExpExecArray | null;
+  while ((propMatch = propRe.exec(pass1)) !== null) {
+    const name = propMatch[1];
+    const value = propMatch[2].trim();
+    if (!UNSUPPORTED_COLOR_FN_TEST.test(value)) {
+      customProps.set(name, value);
+    }
+  }
+
+  // Pass 2: resolve var(--...) inside remaining color-mix(...) and convert to rgb/rgba
+  pass1 = replaceColorFunctions(pass1, (fullExpr, fnName) => {
+    if (fnName !== 'color-mix') {
+      return toSafeColor(fullExpr) ?? '#334155';
+    }
+    const resolved = fullExpr.replace(
+      /var\(\s*(--[a-zA-Z0-9_-]+)(?:\s*,\s*([^)]+))?\s*\)/g,
+      (_m, varName: string, fallback?: string) =>
+        customProps.get(varName) ?? fallback?.trim() ?? ''
+    );
+    const converted = toSafeColor(resolved);
+    if (converted) return converted;
+    return /transparent/i.test(resolved) ? 'transparent' : '#334155';
+  });
+
+  return pass1;
+}
+
+function readStylesheetText(sheet: CSSStyleSheet): string | null {
+  try {
+    return Array.from(sheet.cssRules)
+      .map((rule) => rule.cssText)
+      .join('\n');
+  } catch {
+    // Cross-origin stylesheet (e.g. Google Fonts) cannot be read; leave untouched
+    return null;
+  }
+}
+
 /**
  * Exports a rendered DOM node (e.g. Dipak Time Gujarati Cash Memo sheet)
  * directly to a sharp A4 PDF, preserving Gujarati Unicode fonts & green border styling.
@@ -840,6 +968,30 @@ export async function downloadElementAsA4Pdf(
   filename: string,
   autoDownload = true
 ): Promise<Blob> {
+  const toSafeColor = createCanvasColorConverter();
+  const customProps = new Map<string, string>();
+  const sanitizedLinks = new Map<string, string>();
+
+  // Pre-read & sanitize same-origin external stylesheets (e.g. Vite production CSS bundle)
+  for (const sheet of Array.from(document.styleSheets)) {
+    const owner = sheet.ownerNode;
+    if (!(owner instanceof HTMLLinkElement)) continue;
+    const rawCss = readStylesheetText(sheet);
+    if (!rawCss || !UNSUPPORTED_COLOR_FN_TEST.test(rawCss)) continue;
+    const sanitized = sanitizeCssColors(rawCss, toSafeColor, customProps);
+    if (owner.href) sanitizedLinks.set(owner.href, sanitized);
+    const rawHref = owner.getAttribute('href');
+    if (rawHref) sanitizedLinks.set(rawHref, sanitized);
+  }
+
+  // Also seed custom props from inline <style> tags before sanitizing (vite dev mode)
+  for (const styleTag of Array.from(document.querySelectorAll('style'))) {
+    const text = styleTag.textContent ?? '';
+    if (text && UNSUPPORTED_COLOR_FN_TEST.test(text)) {
+      sanitizeCssColors(text, toSafeColor, customProps);
+    }
+  }
+
   const canvas = await html2canvas(element, {
     scale: 2.5,
     useCORS: true,
@@ -848,10 +1000,37 @@ export async function downloadElementAsA4Pdf(
     onclone: (clonedDoc) => {
       // Remove dark class so light bill colors stay faithful during capture
       clonedDoc.documentElement.classList.remove('dark');
+
+      // Replace external same-origin stylesheets containing oklch/color-mix with sanitized inline CSS
+      const links = clonedDoc.querySelectorAll('link[rel="stylesheet"]');
+      links.forEach((link) => {
+        const href = (link as HTMLLinkElement).href;
+        const rawHref = link.getAttribute('href') ?? '';
+        const sanitized = sanitizedLinks.get(href) ?? sanitizedLinks.get(rawHref);
+        if (sanitized !== undefined) {
+          const styleEl = clonedDoc.createElement('style');
+          styleEl.textContent = sanitized;
+          link.replaceWith(styleEl);
+        }
+      });
+
+      // Sanitize inline <style> tags (e.g. during vite dev)
       const styleTags = clonedDoc.querySelectorAll('style');
       styleTags.forEach((tag) => {
-        if (tag.textContent && tag.textContent.includes('oklch(')) {
-          tag.textContent = tag.textContent.replace(/oklch\([^)]*\)/g, '#334155');
+        if (tag.textContent && UNSUPPORTED_COLOR_FN_TEST.test(tag.textContent)) {
+          tag.textContent = sanitizeCssColors(tag.textContent, toSafeColor, customProps);
+        }
+      });
+
+      // Sanitize any inline style attributes with unsupported color functions
+      const styledNodes = clonedDoc.querySelectorAll('[style]');
+      styledNodes.forEach((node) => {
+        const styleAttr = node.getAttribute('style');
+        if (styleAttr && UNSUPPORTED_COLOR_FN_TEST.test(styleAttr)) {
+          node.setAttribute(
+            'style',
+            sanitizeCssColors(styleAttr, toSafeColor, customProps)
+          );
         }
       });
     },
