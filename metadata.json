@@ -1,0 +1,6 @@
+{
+  "name": "InvoicePro",
+  "description": "Professional Indian GST invoice, cash memo, customer, payment, and reporting workspace with A4 PDF exports and a companion Python backend.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
